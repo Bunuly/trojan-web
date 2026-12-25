@@ -9,16 +9,16 @@
 **已有本仓库源码**，在仓库根目录执行：
 
 ```sh
-git pull --ff-only && sudo python3 deploy/update.py
+git pull --ff-only https://github.com/Bunuly/trojan-web.git main && sudo python3 deploy/update.py
 ```
 
-**第一次在其他服务器上使用**，为这台机器配置好私有仓库只读 Deploy Key 后执行：
+**第一次在其他服务器上使用**，直接通过 HTTPS 克隆公开仓库、安装缺少的依赖并更新面板：
 
 ```sh
-git clone git@github.com:Bunuly/trojan-web.git && cd trojan-web && sudo python3 deploy/update.py --install-deps
+git clone https://github.com/Bunuly/trojan-web.git && cd trojan-web && sudo python3 deploy/update.py --install-deps
 ```
 
-也可在已授权的电脑上下载仓库，再把完整源码传到服务器。更新脚本在本机编译，运行前请确认代码来源可信。用 root 登录时可省略 `sudo`。没有向目标服务器复制管理员密码的步骤。
+如果使用源码压缩包，解压后在源码根目录执行 `sudo python3 deploy/update.py --install-deps`。后续更新需重新下载压缩包。用 root 登录时可省略 `sudo`。
 
 | 想做的事 | 在仓库根目录运行 |
 | --- | --- |
@@ -66,10 +66,10 @@ crontab -l
 
 ## 2. 获取与构建
 
-私有仓库需要只读权限。建议在构建机上编译，避免把个人 GitHub 私钥复制到各台服务器。已验证 Go 1.24.4、Linux amd64。首次构建需要获取 Go 依赖，浏览器端的部分库仍从外部 CDN 加载。
+公开仓库可通过 HTTPS 匿名克隆。已验证 Go 1.24.4、Linux amd64。首次构建需要获取 Go 依赖，浏览器端的部分库仍从外部 CDN 加载。
 
 ```sh
-git clone git@github.com:Bunuly/trojan-web.git
+git clone https://github.com/Bunuly/trojan-web.git
 cd trojan-web
 git rev-parse HEAD
 go mod download
@@ -135,7 +135,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://panel.example.com:8443/auth/lo
 
 把上面的域名换成自己的。预期注册路径返回 404，未登录的身份查询返回 401，18080 仅监听回环地址。用浏览器无痕窗口验证单次登录、刷新、退出，再用现有客户端验证 443。80 和 443 的普通网页请求不应显示管理登录页。
 
-后续更新在干净的工作目录执行 `git pull --ff-only`，查看 `git diff ORIG_HEAD HEAD -- deploy/ README.md`，按第 2 节重新构建。保留各台机器的证书路径、域名和本地配置。仅程序更新时，备份旧二进制后执行：
+后续更新在干净的工作目录执行 `git pull --ff-only https://github.com/Bunuly/trojan-web.git main`，查看 `git diff ORIG_HEAD HEAD -- deploy/ README.md`，按第 2 节重新构建。保留各台机器的证书路径、域名和本地配置。仅程序更新时，备份旧二进制后执行：
 
 ```sh
 set -eu
