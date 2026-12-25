@@ -1,0 +1,118 @@
+# Trojan Web 单次登录修补版
+
+适用于已经运行 **Jrohy/trojan v2.15.3**、已有管理员账号的服务器。更新范围是管理面板和入口配置。客户端继续连接原来的 443 端口，管理员访问 `https://面板域名:8443/`，用 `admin` 和**目标机器自己的管理员密码**登录一次。
+
+基于 [Jrohy/trojan v2.15.3](https://github.com/Jrohy/trojan/tree/b7a7054a3a2cff35805c6f7afaafa502973e0873)，保留 [GPL-3.0 许可证](LICENSE)。`web/templates/` 包含从对应版本提取并适配的前端资源，构建时直接嵌入 Go 程序。仓库只提供修补程序和部署示例。各机器的数据库、密码、域名、证书和密钥由各自维护。
+
+## 修复内容
+
+- 移除公开注册路由，Nginx 也拒绝访问 `/auth/register`。已登录管理员才能修改自己的密码。参见 [CVE-2024-55215](https://www.cve.org/CVERecord?id=CVE-2024-55215)。
+- 登录成功后同时签发 JWT 和安全会话 Cookie，管理接口同时检查两者。退出后旧会话失效，重启面板后需要重新登录。原 `/entry` 会跳回登录首页。
+- 面板仅监听 `127.0.0.1:18080`。Nginx 在 8443 提供 HTTPS、登录限速和 WebSocket 转发。前端的 `X-Panel-Authorization` 由反向代理转换为后端使用的认证头，部署时要同步安装代理片段。
+- 公网 80 只提供静态页和证书验证。443 的普通网页回落到该静态页，无法通过旧入口访问管理界面。
+
+## 1. 更新前检查
+
+**首次接入顺序**：核对管理员数据 → 构建并测试 → 配置反向代理 → 切换面板 → 验证客户端。
+
+以下示例适用于 Debian 13、systemd 和 Nginx。先确认 SSH 可用，并在有维护窗口时切换。以 root 执行服务器上的安装命令。
+
+```sh
+systemctl cat trojan-web
+systemctl cat trojan
+ss -lntp
+crontab -l
+```
+
+1. 确认原管理员可登录，备份本机的 MariaDB、`/var/lib/trojan-manager`、服务配置、证书及定时任务。复制 LevelDB 目录前先停止 `trojan-web`。缺少管理员数据的机器需要先在本机安全恢复原管理员记录，再开放公网入口。
+2. 确认客户端服务使用 443，网页回落目标是本机 80，且客户端流量不经过管理面板。依赖旧公网订阅链接的场景需单独核验，原订阅路由现在受登录保护。
+3. 准备域名、有效证书和私钥。只开放所需的 SSH、80、443 和 8443，18080 仅供本机使用。已有 Nginx 站点时，合并现有 80 端口配置，避免重复的 `default_server`、`map` 或限速区。
+4. 检查证书续期方式。示例使用 `/var/www/acme` 作为 HTTP-01 验证根目录。原先使用独占 80 端口的 standalone 模式时，应先调整续期任务并验证。证书更新后重载 Nginx，并让客户端服务重新读取证书。
+
+## 2. 获取与构建
+
+私有仓库需要只读权限。建议在构建机上编译，避免把个人 GitHub 私钥复制到各台服务器。已验证 Go 1.24.4、Linux amd64。首次构建需要获取 Go 依赖，浏览器端的部分库仍从外部 CDN 加载。
+
+```sh
+git clone git@github.com:Bunuly/trojan-web.git
+cd trojan-web
+git rev-parse HEAD
+go mod download
+go mod verify
+go test -mod=readonly ./web
+go build -mod=readonly -buildvcs=false -ldflags '-s -w -X trojan/trojan.MVersion=v2.15.3-local.4' -o trojan-panel .
+sha256sum trojan-panel
+```
+
+若在其他机器构建，将 `trojan-panel` 和 `deploy/` 一起传到目标机的工作目录，核对文件校验值。不同架构需要分别编译。保留原来的 `/usr/local/bin/trojan` 管理工具。
+
+## 3. 首次切换
+
+在目标机工作目录执行，下面两段命令共用同一个 shell 中的 `backup` 变量。先将 [Nginx 配置](deploy/panel.conf.example) 中所有 `panel.example.com` 和两处证书路径替换为本机实际值。确认 [代理片段](deploy/panel-proxy.inc) 与 [systemd 覆盖配置](deploy/panel.conf) 的端口一致。示例假设 Nginx 已安装且加载 `/etc/nginx/conf.d/*.conf`。
+
+```sh
+set -eu
+backup=$(mktemp -d /root/panel-backup.XXXXXX)
+echo "$backup"
+systemctl cat trojan-web > "$backup/service.txt"
+cp -a /etc/nginx "$backup/nginx"
+if test -d /etc/systemd/system/trojan-web.service.d; then
+  cp -a /etc/systemd/system/trojan-web.service.d "$backup/"
+fi
+if test -f /usr/local/libexec/trojan-panel; then
+  cp -a /usr/local/libexec/trojan-panel "$backup/"
+fi
+cp deploy/panel.conf.example "$backup/site.conf"
+editor "$backup/site.conf"
+```
+
+确认配置已填好。先处理现有 80 端口站点冲突，同一站点只保留一份。下列命令会短暂停止网页后台，保留客户端进程和数据库。
+
+```sh
+set -eu
+if grep -q 'panel.example.com' "$backup/site.conf"; then
+  echo '请先填写自己的域名与证书路径'
+  exit 1
+fi
+install -d /usr/local/libexec /etc/systemd/system/trojan-web.service.d
+install -m 755 trojan-panel /usr/local/libexec/trojan-panel.next
+install -m 644 deploy/panel-proxy.inc /etc/nginx/panel-proxy.inc
+install -m 644 "$backup/site.conf" /etc/nginx/conf.d/trojan-panel.conf
+nginx -t
+systemctl stop trojan-web
+cp -a /var/lib/trojan-manager "$backup/"
+mv /usr/local/libexec/trojan-panel.next /usr/local/libexec/trojan-panel
+install -m 644 deploy/panel.conf /etc/systemd/system/trojan-web.service.d/panel.conf
+systemctl daemon-reload
+systemctl enable nginx trojan-web
+systemctl restart nginx
+systemctl start trojan-web
+```
+
+## 4. 验收与后续同步
+
+```sh
+systemctl is-active nginx trojan-web trojan
+ss -lntp | grep -E ':(80|443|8443|18080) '
+curl -sS -o /dev/null -w '%{http_code}\n' https://panel.example.com:8443/auth/register
+curl -sS -o /dev/null -w '%{http_code}\n' https://panel.example.com:8443/auth/loginUser
+```
+
+把上面的域名换成自己的。预期注册路径返回 404，未登录的身份查询返回 401，18080 仅监听回环地址。用浏览器无痕窗口验证单次登录、刷新、退出，再用现有客户端验证 443。80 和 443 的普通网页请求不应显示管理登录页。
+
+后续更新在干净的工作目录执行 `git pull --ff-only`，查看 `git diff ORIG_HEAD HEAD -- deploy/ README.md`，按第 2 节重新构建。保留各台机器的证书路径、域名和本地配置。仅程序更新时，备份旧二进制后执行：
+
+```sh
+set -eu
+backup=$(mktemp -d /root/panel-update.XXXXXX)
+echo "$backup"
+cp -a /usr/local/libexec/trojan-panel "$backup/"
+install -m 755 trojan-panel /usr/local/libexec/trojan-panel.next
+mv /usr/local/libexec/trojan-panel.next /usr/local/libexec/trojan-panel
+systemctl restart trojan-web
+systemctl is-active trojan-web
+```
+
+**回退**：程序更新失败时，从刚才的备份目录恢复上一份已修补的二进制并重启 `trojan-web`。首次迁移失败时，先保持公网管理入口关闭，按备份还原对应的 Nginx 和 systemd 配置，执行 `nginx -t` 和 `systemctl daemon-reload`。旧版存在注册漏洞，恢复期间应保持公网隔离。仅更换程序无需覆盖数据库。
+
+不要使用上游一键升级脚本覆盖修补版。仓库中的 `asset/` 供原项目编译时嵌入资源使用。

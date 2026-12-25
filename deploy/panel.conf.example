@@ -1,0 +1,49 @@
+map $http_upgrade $panel_connection {
+    default upgrade;
+    '' close;
+}
+limit_req_zone $binary_remote_addr zone=panel_login:1m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=panel_all:1m rate=15r/s;
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name panel.example.com;
+    server_tokens off;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/acme;
+        try_files $uri =404;
+    }
+    location = / {
+        default_type text/html;
+        return 200 '<!doctype html><title>Welcome</title><p>Welcome</p>';
+    }
+    location / { return 404; }
+}
+server {
+    listen 8443 ssl;
+    listen [::]:8443 ssl;
+    server_name panel.example.com;
+    ssl_certificate /etc/letsencrypt/live/panel.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/panel.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log off;
+    error_log /var/log/nginx/panel-error.log crit;
+    add_header Cache-Control "no-store" always;
+    add_header X-Frame-Options DENY always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy same-origin always;
+    if ($host != panel.example.com) { return 404; }
+    limit_req_status 429;
+    location = /auth/register { return 404; }
+    location = /entry { return 303 https://$host:8443/; }
+    location = /auth/login {
+        client_max_body_size 4k;
+        limit_req zone=panel_login burst=5 nodelay;
+        include /etc/nginx/panel-proxy.inc;
+    }
+    location / {
+        limit_req zone=panel_all burst=60 nodelay;
+        include /etc/nginx/panel-proxy.inc;
+    }
+}

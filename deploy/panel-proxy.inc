@@ -1,0 +1,10 @@
+proxy_pass http://127.0.0.1:18080;
+proxy_http_version 1.1;
+proxy_set_header Host $http_host;
+proxy_set_header X-Forwarded-Proto https;
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header Authorization $http_x_panel_authorization;
+proxy_set_header X-Panel-Authorization "";
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $panel_connection;
+proxy_read_timeout 3600s;
