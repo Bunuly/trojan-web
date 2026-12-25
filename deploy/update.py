@@ -293,6 +293,8 @@ def update(args, domain, site, acme, tmp):
             # 兼容旧版续期任务在执行 acme.sh 后启动面板的顺序。
             unit += "\nExecStartPost=/usr/bin/systemctl --no-block reload nginx.service\n"
         (folder / "unit.new").write_text(unit)
+    # 临时下载的源码会在更新结束时移除，保留本次更新对应的回退脚本。
+    shutil.copy2(Path(__file__).resolve(), folder / "update.py")
     save_state(folder, paths)
     shutil.copy2(CONFIG, folder / "config.json")
     (folder / "service.txt").write_text(output("systemctl", "cat", SERVICE))
@@ -328,7 +330,7 @@ def update(args, domain, site, acme, tmp):
         restore(folder)
         raise
     print(f"更新成功：https://{domain}:8443/   请用本机原 admin 密码登录。")
-    print(f"手动回退：sudo python3 deploy/update.py --rollback {folder}")
+    print(f"手动回退：sudo python3 {folder}/update.py --rollback {folder}")
 
 
 def main():

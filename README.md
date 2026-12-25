@@ -1,10 +1,20 @@
 # Trojan Web 单次登录修补版
 
+## 一键更新
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Bunuly/trojan-web/main/deploy/update.sh | bash
+```
+
+在已安装面板的服务器上执行，首次迁移和以后更新都用这一条。脚本会下载最新的 `main` 源码，按需通过 apt 安装缺少的 Go 和 Nginx，执行检查、构建、备份和更新，最后清理临时目录。无需 Git、GitHub 账号或 SSH 密钥。
+
+适用于已有管理员的 Debian 12/13 服务器。需要 Bash、curl、tar、Python 3.9+ 及 root 或 sudo 权限。继续使用本机原有账号、数据和客户端配置。更新时管理页会短暂停用，请保留终端输出的备份路径及回退命令。多域名证书可将命令末尾的 `bash` 换成 `bash -s -- --domain panel.example.com --install-deps`，并填入自己的域名。仅预检时换成 `bash -s -- --check`。
+
 适用于已经运行 **Jrohy/trojan v2.15.3**、已有管理员账号的服务器。更新范围是管理面板和入口配置。客户端继续连接原来的 443 端口，管理员访问 `https://面板域名:8443/`，用 `admin` 和**目标机器自己的管理员密码**登录一次。
 
 基于 [Jrohy/trojan v2.15.3](https://github.com/Jrohy/trojan/tree/b7a7054a3a2cff35805c6f7afaafa502973e0873)，保留 [GPL-3.0 许可证](LICENSE)。`web/templates/` 包含从对应版本提取并适配的前端资源，构建时直接嵌入 Go 程序。仓库只提供修补程序和部署示例。各机器的数据库、密码、域名、证书和密钥由各自维护。
 
-## 一键更新已有服务器
+## 已有源码时更新
 
 **已有本仓库源码**，在仓库根目录执行：
 
