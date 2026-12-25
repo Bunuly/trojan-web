@@ -4,6 +4,41 @@
 
 基于 [Jrohy/trojan v2.15.3](https://github.com/Jrohy/trojan/tree/b7a7054a3a2cff35805c6f7afaafa502973e0873)，保留 [GPL-3.0 许可证](LICENSE)。`web/templates/` 包含从对应版本提取并适配的前端资源，构建时直接嵌入 Go 程序。仓库只提供修补程序和部署示例。各机器的数据库、密码、域名、证书和密钥由各自维护。
 
+## 一键更新已有服务器
+
+**已有本仓库源码**，在仓库根目录执行：
+
+```sh
+git pull --ff-only && sudo python3 deploy/update.py
+```
+
+**第一次在其他服务器上使用**，为这台机器配置好私有仓库只读 Deploy Key 后执行：
+
+```sh
+git clone git@github.com:Bunuly/trojan-web.git && cd trojan-web && sudo python3 deploy/update.py --install-deps
+```
+
+也可在已授权的电脑上下载仓库，再把完整源码传到服务器。更新脚本在本机编译，运行前请确认代码来源可信。用 root 登录时可省略 `sudo`。没有向目标服务器复制管理员密码的步骤。
+
+| 想做的事 | 在仓库根目录运行 |
+| --- | --- |
+| 先检查安装方式、端口、管理员状态和证书 | `sudo python3 deploy/update.py --check` |
+| 证书有多个域名或通配符 | `sudo python3 deploy/update.py --domain panel.example.com` |
+| 允许 apt 安装缺失的 Nginx 和 Go | `sudo python3 deploy/update.py --install-deps` |
+| 回退上次程序和入口配置 | `sudo python3 deploy/update.py --rollback /var/backups/trojan-web/update-实际目录名` |
+
+**适用范围**：Debian 12/13、systemd、Python 3.9+、curl、openssl、ss 和满足 `go.mod` 要求的 Go。已在 Debian 13 的现有修补版上做过只读检查。依赖下载需要网络，构建和备份至少预留 1 GiB 空间。面板域名须已解析到本机，有效的证书与私钥来自本机 Trojan 配置。请在服务商防火墙和本机防火墙按需放行 TCP 8443，脚本不会修改防火墙。
+
+- **首次迁移**支持原版 `trojan-web.service` 以 `trojan web` 直接监听 80，客户端服务在 443 回落到本机 80。脚本使用本机证书生成 8443 站点，把旧管理程序切换到仅回环可见的修补版。Nginx 的发行版默认站点链接会被备份并停用。发现其他站点、自定义启动参数、未初始化管理员或端口冲突时会停止，请改用下方手工步骤。使用受支持的 acme.sh 独占端口验证时会切换到 Webroot，请核对现有续期任务和证书重载钩子。
+- **后续更新**识别已使用本仓库路径、回环端口 18080 和 Nginx 8443 的服务器。只替换面板二进制，保留各机的站点和 systemd 设置。相同构建通过检查后跳过重启。若仓库中的代理模板发生变化，请单独核对配置差异。
+- **数据保留**：沿用本机管理员、LevelDB 和 MariaDB。脚本不导入 SQL、不重建用户、不改客户端配置、不主动重启 443 服务。切换时管理页会短暂不可用，需重新登录。旧公网订阅地址受登录保护，依赖自动拉取订阅的客户端请先单独确认。
+- **备份与验收**：构建和测试完成后再停面板，备份本机管理数据、客户端配置和本次涉及的程序、配置。检查管理员状态、注册入口封禁、匿名访问限制、证书、客户端服务进程和配置文件校验值。切换失败自动尝试回退；恢复仅针对程序和入口配置，避免把业务数据覆盖为旧快照。备份目录仅 root 可读，包含敏感配置，另行做好数据库和异机备份。
+- **失败处理**：记录输出的备份目录，查看 `journalctl -u trojan-web -u nginx -n 50`。若中途断电、强制结束或自动回退失败，检查备份后执行上表中的回退命令。旧面板重新暴露前务必限制管理端口访问。回退不卸载 apt 依赖。
+
+成功后访问脚本输出的 `https://你的域名:8443/`，用该机原来的 `admin` 登录，确认用户、流量、退出和原客户端均正常。健康检查不需要管理员密码，无法代替真实账号的登录验收。
+
+---
+
 ## 修复内容
 
 - 移除公开注册路由，Nginx 也拒绝访问 `/auth/register`。已登录管理员才能修改自己的密码。参见 [CVE-2024-55215](https://www.cve.org/CVERecord?id=CVE-2024-55215)。
