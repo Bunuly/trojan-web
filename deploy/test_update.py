@@ -38,8 +38,8 @@ class TestUpdate(unittest.TestCase):
 
         for name, value in dict(run=record, output=lambda *a: "1234", active=self.active.__contains__,
                                 build=lambda target: target.write_text("patched"),
-                                validate_sites=lambda: None, install_deps=lambda allow: None,
-                                wait_ready=lambda domain: None).items():
+                                validate_sites=lambda: None, install_deps=lambda allow, need_nginx: None,
+                                wait_ready=lambda domain, panel: None).items():
             mock = patch.object(u, name, value)
             mock.start()
             self.addCleanup(mock.stop)
@@ -47,10 +47,11 @@ class TestUpdate(unittest.TestCase):
         mock.start()
         self.addCleanup(mock.stop)
 
-    def apply(self, site=None, acme=None):
+    def apply(self, site=None, acme=None, panel=None):
+        panel = panel or u.Panel(u.PANEL, 18080)
         with tempfile.TemporaryDirectory(dir=self.root) as work:
-            with patch.object(u, "preflight", return_value=(self.domain, site, acme)):
-                u.update(self.args, self.domain, site, acme, Path(work))
+            with patch.object(u, "preflight", return_value=(self.domain, site, acme, panel)):
+                u.update(self.args, self.domain, site, acme, panel, Path(work))
 
     def assert_preserved(self):
         self.assertEqual(u.CONFIG.read_text(), "original client config")
@@ -89,7 +90,7 @@ class TestUpdate(unittest.TestCase):
         u.PANEL.write_text("patched")
         with patch.object(u, "verify") as verify:
             self.apply()
-            verify.assert_called_once_with(self.domain)
+            verify.assert_called_once_with(self.domain, u.Panel(u.PANEL, 18080))
         self.assertEqual(self.commands, [])
 
     def test_build_failure_leaves_running_panel_untouched(self):
@@ -119,6 +120,47 @@ class TestUpdate(unittest.TestCase):
         for p in (u.PANEL, u.UNIT, u.PROXY, u.SITE):
             self.assertFalse(p.exists())
         self.assert_preserved()
+
+    def test_patched_service_matches_only_local_listener_and_exact_command(self):
+        binary = u.PANEL.parent / "trojan-web.subfix-abcdef012345"
+        self.assertTrue(u.panel_path(binary))
+        self.assertFalse(u.panel_path(self.root.parent / binary.name))
+        for port in (8080, 18080):
+            argv = [bytes(binary), b"web", b"--host", b"127.0.0.1", b"--port", str(port).encode()]
+            with patch.object(Path, "stat", return_value=SimpleNamespace(st_uid=0, st_mode=0o755)), (
+                patch.object(u, "listener", return_value=[f"LISTEN 0 64 127.0.0.1:{port} pid=42,"])
+            ), patch.object(u, "check_admin"):
+                self.assertEqual(u.existing_panel("42", binary, argv), u.Panel(binary, port))
+                with self.assertRaises(RuntimeError):
+                    u.existing_panel("43", binary, argv)
+                with self.assertRaises(RuntimeError):
+                    u.existing_panel("42", binary, argv + [b"--ssl"])
+
+    def test_existing_override_preserves_port_and_rollback(self):
+        for port in (8080, 18080):
+            with self.subTest(port=port):
+                binary = self.root / f"trojan-web.subfix-{port}"
+                binary.write_text("previous")
+                panel = u.Panel(binary, port)
+                with patch.object(u, "install_deps") as deps:
+                    self.apply(panel=panel)
+                    deps.assert_called_once_with(False, port == 18080)
+                self.assertEqual(binary.read_text(), "patched")
+                self.assertFalse(u.UNIT.exists())
+                self.assertFalse(u.SITE.exists())
+                backup, = [b for b in u.BACKUPS.glob("update-*") if (b / binary.name).exists()]
+                u.restore(backup)
+                self.assertEqual(binary.read_text(), "previous")
+
+    def test_subscription_rejects_login_page_and_unauthorized(self):
+        for response in ("Unauthorized\n401", "<html>login</html>\n200", "token is error\n404"):
+            with patch.object(u, "output", return_value=response):
+                with self.assertRaises(RuntimeError):
+                    u.check_subscription("http://127.0.0.1:8080/")
+        with patch.object(u, "output", return_value="token is error\n200") as probe:
+            u.check_subscription("https://admin.example.org:8443/", "admin.example.org")
+            self.assertIn("admin.example.org:8443:127.0.0.1", probe.call_args.args)
+            self.assertTrue(probe.call_args.args[-1].endswith("/trojan/user/subscribe?token=probe"))
 
     def test_uninitialized_admin_stops_update(self):
         with patch.object(u, "output", return_value='{"code":201}'):

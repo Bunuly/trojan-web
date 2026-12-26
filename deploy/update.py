@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
 DEPLOY = REPO / "deploy"
@@ -93,6 +94,33 @@ def certificate(config, domain):
     return domain, cert, key
 
 
+class Panel(NamedTuple):
+    binary: Path
+    port: int
+
+
+def panel_path(path):
+    return path == PANEL or (path.parent == PANEL.parent and
+                             re.fullmatch(r"trojan-web[.][A-Za-z0-9_-]+", path.name) is not None)
+
+
+def existing_panel(pid, binary, argv):
+    # 保留已部署的服务命令和代理，只更新 systemd 正在运行的程序。
+    require(panel_path(binary) and binary.stat().st_uid == 0 and not binary.stat().st_mode & 0o022,
+            "面板路径或程序权限异常。")
+    port = 18080
+    if binary != PANEL:
+        require(argv[-1] in (b"8080", b"18080") and
+                argv == [os.fsencode(binary), b"web", b"--host", b"127.0.0.1", b"--port", argv[-1]],
+                "自定义面板启动参数不匹配。")
+        port = int(argv[-1])
+    ports = listener(port)
+    require(len(ports) == 1 and f"127.0.0.1:{port}" in ports[0] and f"pid={pid}," in ports[0],
+            "面板未独占指定的回环端口。")
+    check_admin(port)
+    return Panel(binary, port)
+
+
 def preflight(domain):
     require(not PANEL.is_symlink() and not DATA.is_symlink(), "面板或数据目录为软链接，请手工检查。")
     require(active(SERVICE) and active("trojan"), "请确认 trojan-web 和 trojan 都已启动。")
@@ -101,21 +129,21 @@ def preflight(domain):
     require(config.get("local_port") == 443 and config.get("remote_port") == 80
             and config.get("remote_addr") in ("localhost", "127.0.0.1"),
             "只支持 443 客户端服务回落到本机 80 的配置。")
-    domain, cert, key = certificate(config, domain)
     pid = output("systemctl", "show", SERVICE, "-p", "MainPID", "--value")
     require(int(pid) > 1, "面板进程未就绪。")
     binary = Path(f"/proc/{pid}/exe").resolve(strict=True)
-    ports = listener(18080)
-    if ports:
-        require(binary == PANEL and len(ports) == 1 and "127.0.0.1:18080" in ports[0]
-                and f"pid={pid}," in ports[0] and active("nginx"),
-                "18080 被其他进程占用或现有反向代理不兼容。")
-        check_admin(18080)
-        require(request(f"https://{domain}:8443/auth/check", domain) == "200",
-                "现有 HTTPS 入口异常，先检查域名和 Nginx。")
-        return domain, None, None
-    old_ports = listener(80)
     argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    if panel_path(binary):
+        panel = existing_panel(pid, binary, argv)
+        if panel.port == 8080:
+            return None, None, None, panel
+        domain, _, _ = certificate(config, domain)
+        require(active("nginx") and request(f"https://{domain}:8443/auth/check", domain) == "200",
+                "现有 HTTPS 入口异常，先检查域名和 Nginx。")
+        return domain, None, None, panel
+    domain, cert, key = certificate(config, domain)
+    require(not listener(18080), "18080 已被占用。")
+    old_ports = listener(80)
     require(argv[1:] == [b"web"], "原面板包含自定义启动参数，请先核对现有 systemd 配置。")
     require(binary.name == "trojan" and old_ports and all(f"pid={pid}," in line for line in old_ports)
             and not listener(8443), "端口或旧版面板不符合原版直连布局。")
@@ -129,7 +157,7 @@ def preflight(domain):
     template = (DEPLOY / "panel.conf.example").read_text()
     site = re.sub(r"(?m)^    ssl_certificate .*;$", f"    ssl_certificate {cert};", template)
     site = re.sub(r"(?m)^    ssl_certificate_key .*;$", f"    ssl_certificate_key {key};", site)
-    return domain, site.replace("panel.example.com", domain), acme
+    return domain, site.replace("panel.example.com", domain), acme, Panel(PANEL, 18080)
 
 
 def validate_sites():
@@ -154,10 +182,10 @@ def renewal(cert):
     return None
 
 
-def install_deps(allow):
+def install_deps(allow, need_nginx):
     missing = []
     for name, pkg in (("nginx", "nginx"), ("go", "golang-go")):
-        if not shutil.which(name):
+        if (name != "nginx" or need_nginx) and not shutil.which(name):
             missing.append(pkg)
     if not missing:
         return
@@ -189,22 +217,40 @@ def atomic(path, source, mode):
         Path(name).unlink(missing_ok=True)
 
 
-def verify(domain):
-    check_admin(18080)
-    require(active(SERVICE) and active("trojan") and active("nginx"), "服务状态异常。")
-    ports = listener(18080)
-    require(len(ports) == 1 and "127.0.0.1:18080" in ports[0], "后台监听地址异常。")
+def check_subscription(base, domain=None):
+    url = base + "trojan/user/subscribe?token=probe"
+    args = ["curl", "--noproxy", "*", "--max-time", "5", "-fsS", "-w", "\n%{http_code}"]
+    if domain:
+        args += ["--resolve", f"{domain}:8443:127.0.0.1"]
+    require(output(*args, url) == "token is error\n200", "订阅未进入令牌校验或错误接受了无效令牌。")
+
+
+def verify(domain, panel):
+    pid = output("systemctl", "show", SERVICE, "-p", "MainPID", "--value")
+    require(Path(f"/proc/{pid}/exe").resolve() == panel.binary, "实际运行的程序与更新目标不符。")
+    check_admin(panel.port)
+    require(active(SERVICE) and active("trojan"), "服务状态异常。")
+    ports = listener(panel.port)
+    require(len(ports) == 1 and f"127.0.0.1:{panel.port}" in ports[0] and
+            f"pid={pid}," in ports[0], "后台监听地址异常。")
+    local = f"http://127.0.0.1:{panel.port}/"
+    check_subscription(local)
+    require(request(local + "auth/loginUser") == "401", "管理接口未要求登录。")
+    if panel.port == 8080:
+        return
+    require(active("nginx"), "Nginx 未运行。")
     base = f"https://{domain}:8443/"
+    check_subscription(base, domain)
     for path, status in (("", "200"), ("auth/check", "200"), ("auth/register", "404"),
                          ("auth/loginUser", "401")):
         require(request(base + path, domain) == status, "管理入口检查失败：" + path)
     require(request("http://127.0.0.1/auth/check") == "404", "80 端口仍开放旧面板。")
 
 
-def wait_ready(domain):
+def wait_ready(domain, panel):
     for attempt in range(15):
         try:
-            verify(domain)
+            verify(domain, panel)
             return
         except (RuntimeError, subprocess.CalledProcessError):
             if attempt == 14:
@@ -235,7 +281,7 @@ def save_state(folder, paths):
 def restore(folder):
     state = json.loads((folder / "state.json").read_text())
     files = state["files"]
-    require(str(PANEL) in files, "未找到有效备份。")
+    require(any(panel_path(Path(name)) for name in files), "未找到有效备份。")
     for name, item in files.items():
         if "copy" in item:
             require((folder / item["copy"]).is_file(), "备份不完整，无法恢复：" + name)
@@ -261,8 +307,8 @@ def restore(folder):
     print("已回退面板程序与配置。若原程序有漏洞，请限制旧面板的公网访问。")
 
 
-def update(args, domain, site, acme, tmp):
-    install_deps(args.install_deps)
+def update(args, domain, site, acme, panel, tmp):
+    install_deps(args.install_deps, panel.port == 18080)
     require((DEPLOY / "panel.conf").is_file() and (DEPLOY / "panel-proxy.inc").is_file(),
             "请从完整仓库运行更新脚本。")
     if site:
@@ -271,15 +317,15 @@ def update(args, domain, site, acme, tmp):
     candidate = tmp / "trojan-panel"
     print("开始构建和测试，原面板仍在运行。", flush=True)
     build(candidate)
-    require(preflight(domain) == (domain, site, acme), "构建期间配置发生变化，停止更新。")
-    if not site and digest(PANEL) == digest(candidate):
-        verify(domain)
+    require(preflight(domain) == (domain, site, acme, panel), "构建期间配置发生变化，停止更新。")
+    if not site and digest(panel.binary) == digest(candidate):
+        verify(domain, panel)
         print("当前版本一致且验收通过，无需重启。")
         return
 
     folder = Path(tempfile.mkdtemp(prefix="update-", dir=BACKUPS))
     print("本机备份目录：", folder, flush=True)
-    paths = [PANEL]
+    paths = [panel.binary]
     if site:
         paths += [SITE, PROXY, DEFAULT, UNIT]
         if acme:
@@ -309,7 +355,7 @@ def update(args, domain, site, acme, tmp):
         run("systemctl", "stop", SERVICE)
         require(not active(SERVICE), "旧面板未停止。")
         shutil.copytree(DATA, folder / "manager", symlinks=True)
-        atomic(PANEL, candidate, 0o755)
+        atomic(panel.binary, candidate, 0o755)
         if site:
             atomic(UNIT, folder / "unit.new", 0o644)
             if acme:
@@ -319,7 +365,7 @@ def update(args, domain, site, acme, tmp):
             run("systemctl", "daemon-reload")
             run("systemctl", "enable", "--now", "nginx")
         run("systemctl", "start", SERVICE)
-        wait_ready(domain)
+        wait_ready(domain, panel)
         require(config_hash == digest(CONFIG), "客户端配置在更新期间发生变化。")
         require(before_pid == output("systemctl", "show", "trojan", "-p", "MainPID", "--value"),
                 "客户端服务在更新期间发生重启。")
@@ -329,7 +375,8 @@ def update(args, domain, site, acme, tmp):
         print("切换失败，正在回退本次部署。", file=sys.stderr)
         restore(folder)
         raise
-    print(f"更新成功：https://{domain}:8443/   请用本机原 admin 密码登录。")
+    print("面板更新成功，保留现有 8080 代理入口。" if panel.port == 8080
+          else f"更新成功：https://{domain}:8443/   请用本机原 admin 密码登录。")
     print(f"手动回退：sudo python3 {folder}/update.py --rollback {folder}")
 
 
@@ -359,17 +406,17 @@ def main():
                 "请使用本脚本打印的备份目录。")
         restore(folder)
         return
-    domain, site, acme = preflight(args.domain)
-    print("管理域名：", domain, "模式：", "首次迁移" if site else "原机更新")
+    domain, site, acme, panel = preflight(args.domain)
+    print("面板端口：", panel.port, "管理域名：", domain or "沿用现有代理", "模式：", "首次迁移" if site else "原机更新")
     if acme:
         print("将把 acme.sh 独占 80 的验证方式切到", ACME_ROOT)
     if args.check:
         print("安装布局检查通过。缺少的构建依赖：",
-              [s for s in ("go", "nginx") if not shutil.which(s)] or "无")
+              [s for s in (("go", "nginx") if panel.port == 18080 else ("go",)) if not shutil.which(s)] or "无")
         return
     require(shutil.disk_usage(BACKUPS).free > 1024**3, "请至少预留 1 GiB 空间用于构建和备份。")
     with tempfile.TemporaryDirectory(dir=BACKUPS) as tmp:
-        update(args, domain, site, acme, Path(tmp))
+        update(args, domain, site, acme, panel, Path(tmp))
 
 
 if __name__ == "__main__":

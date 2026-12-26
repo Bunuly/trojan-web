@@ -165,16 +165,24 @@ func staticRouter(router *gin.Engine) {
 	})
 }
 
-func noTokenRouter(router *gin.Engine) {
+// 订阅客户端使用链接中的凭据，不持有管理面板的登录会话。
+func registerPanelRoutes(router *gin.Engine, login gin.HandlerFunc) {
 	router.GET("/trojan/user/subscribe", func(c *gin.Context) {
 		controller.ClashSubInfo(c)
 	})
+	router.Use(panelAccess.require, login)
+	trojanRouter(router)
+	userRouter(router)
+	dataRouter(router)
+	commonRouter(router)
 }
 
 // Start web启动入口
 func Start(host string, port, timeout int, isSSL bool) {
 	host = "127.0.0.1"
-	port = 18080
+	if port != 8080 {
+		port = 18080
+	}
 	router := gin.New()
 	router.Use(gin.Recovery())
 
@@ -183,12 +191,7 @@ func Start(host string, port, timeout int, isSSL bool) {
 	staticRouter(router)
 	auth := Auth(router, timeout)
 	auth.LoginResponse = panelAccess.login
-	router.Use(panelAccess.require, auth.MiddlewareFunc())
-	noTokenRouter(router)
-	trojanRouter(router)
-	userRouter(router)
-	dataRouter(router)
-	commonRouter(router)
+	registerPanelRoutes(router, auth.MiddlewareFunc())
 	controller.ScheduleTask()
 	controller.CollectTask()
 

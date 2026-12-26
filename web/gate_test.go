@@ -47,3 +47,24 @@ func TestPanelSessionLifecycle(t *testing.T) {
 	request("POST", "/auth/logout", cookie, 200)
 	request("GET", "/private", cookie, 401)
 }
+
+func TestSubscriptionWithoutPanelSession(t *testing.T) {
+	router := gin.New()
+	registerPanelRoutes(router, func(c *gin.Context) { c.AbortWithStatus(403) })
+	for _, tc := range []struct {
+		path string
+		code int
+		body string
+	}{
+		{"/trojan/user/subscribe?token=probe", 200, "token is error"},
+		{"/trojan/user/subscribe", 200, "token is null"},
+		{"/trojan/user", 401, ""},
+		{"/trojan/user/page", 401, ""},
+	} {
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if res.Code != tc.code || (tc.body != "" && res.Body.String() != tc.body) {
+			t.Errorf("%s: HTTP %d, %q", tc.path, res.Code, res.Body.String())
+		}
+	}
+}
